@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  computeArchiveStats,
   filterLessonsInArchive,
   getSourceTypeLabel,
   parseImportedArchiveJson,
@@ -87,6 +88,8 @@ export const LessonLibraryView: React.FC<LessonLibraryViewProps> = ({
     () => filterLessonsInArchive(lessons, searchQuery, gradeFilter),
     [lessons, searchQuery, gradeFilter]
   );
+
+  const archiveStats = useMemo(() => computeArchiveStats(lessons), [lessons]);
 
   const startRename = (lesson: SavedLessonRecord) => {
     setEditingId(lesson.id);
@@ -209,6 +212,50 @@ export const LessonLibraryView: React.FC<LessonLibraryViewProps> = ({
               <PlusCircle className="w-4 h-4" />
               <span>Soạn giáo án mới</span>
             </button>
+          </div>
+        </div>
+
+        {/* Compact Archive Statistics Bar */}
+        <div
+          aria-label="Thống kê kho giáo án"
+          data-testid="archive-stats-bar"
+          className="px-6 sm:px-7 py-3.5 bg-slate-50/50 border-t border-slate-100 grid grid-cols-1 md:grid-cols-3 gap-3"
+        >
+          <div className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-600">Tổng số giáo án</span>
+            <span className="text-sm font-bold text-teal-800 tabular-nums">
+              {archiveStats.total} bài
+            </span>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-medium text-slate-600">Khối lớp</span>
+            <div className="flex items-center gap-1.5 text-xs font-semibold tabular-nums">
+              <span className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-800 border border-sky-200/80">
+                10: {archiveStats.byGrade.grade10}
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200/80">
+                11: {archiveStats.byGrade.grade11}
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-violet-50 text-violet-800 border border-violet-200/80">
+                12: {archiveStats.byGrade.grade12}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-medium text-slate-600">Định hướng</span>
+            <div className="flex items-center gap-1.5 text-xs font-semibold tabular-nums">
+              <span className="px-2 py-0.5 rounded-md bg-teal-50 text-teal-800 border border-teal-200/80">
+                ICT: {archiveStats.byOrientation.ict}
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-900 border border-amber-200/80">
+                CS: {archiveStats.byOrientation.cs}
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+                Chung: {archiveStats.byOrientation.chung}
+              </span>
+            </div>
           </div>
         </div>
 

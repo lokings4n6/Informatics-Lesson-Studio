@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { SAMPLE_LESSON_16 } from '../data/sampleLesson16';
 import { LESSON_12_GRAPHICS } from '../data/lesson12Graphics';
 import {
+  classifyLessonOrientation,
+  computeArchiveStats,
   duplicateLessonInArchive,
   filterLessonsInArchive,
   getSourceTypeLabel,
@@ -11,6 +13,7 @@ import {
   parseImportedArchiveJson,
   removeLessonFromArchive,
   renameLessonInArchive,
+  saveArchiveToStorage,
   upsertLessonInArchive,
 } from './lessonArchive';
 
@@ -129,4 +132,77 @@ test('LESSON_12_GRAPHICS is valid CV 5512 bundle and mergePreseededLessons does 
   const secondRun = mergePreseededLessons(afterDelete, [LESSON_12_GRAPHICS], firstRun.seededIds);
   assert.equal(secondRun.archive.length, 0);
   assert.equal(secondRun.newlySeededIds.length, 0);
+});
+
+test('saveArchiveToStorage returns warning message on QuotaExceededError', () => {
+  const original = (globalThis as any).localStorage;
+  try {
+    (globalThis as any).localStorage = {
+      setItem: () => {
+        const err = new Error('Storage full');
+        err.name = 'QuotaExceededError';
+        throw err;
+      },
+    };
+    const res = saveArchiveToStorage([]);
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.isQuotaExceeded, true);
+      assert.match(res.warningMessage, /Sao lưu JSON/);
+    }
+
+    (globalThis as any).localStorage = {
+      setItem: () => undefined,
+    };
+    const okRes = saveArchiveToStorage([]);
+    assert.deepEqual(okRes, { ok: true });
+  } finally {
+    if (original === undefined) {
+      delete (globalThis as any).localStorage;
+    } else {
+      (globalThis as any).localStorage = original;
+    }
+  }
+});
+
+test('computeArchiveStats counts total, grade buckets (10/11/12), and orientations (ICT/CS/Chung)', () => {
+  const ict10 = { ...LESSON_12_GRAPHICS, savedAt: '2026-12-20T01:00:00.000Z' };
+  const cs10 = { ...SAMPLE_LESSON_16, savedAt: '2026-12-20T02:00:00.000Z' };
+  const chung11 = {
+    ...SAMPLE_LESSON_16,
+    id: 'lesson-chung-11',
+    sourceTitle: 'Đạo đức và văn hóa giao tiếp trên mạng',
+    savedAt: '2026-12-20T03:00:00.000Z',
+    lessonPlan: {
+      ...SAMPLE_LESSON_16.lessonPlan,
+      tenBaiHoc: 'Bài 2: Đạo đức và văn hóa giao tiếp trên mạng',
+      monHoc: 'Tin học',
+      lop: '11',
+      mucTieu: {
+        kienThuc: ['Ứng xử văn minh trên không gian mạng'],
+        nangLuc: { nangLucChung: ['Giao tiếp'], nangLucDacThu: ['Nhận thức chuẩn mực'] },
+        phamChat: ['Trách nhiệm'],
+      },
+    },
+  };
+  const cs12 = {
+    ...SAMPLE_LESSON_16,
+    id: 'lesson-cs-12',
+    savedAt: '2026-12-20T04:00:00.000Z',
+    lessonPlan: {
+      ...SAMPLE_LESSON_16.lessonPlan,
+      tenBaiHoc: 'Bài 5: Giới thiệu Trí tuệ nhân tạo (CS)',
+      lop: '12',
+    },
+  };
+
+  assert.equal(classifyLessonOrientation(ict10), 'ICT');
+  assert.equal(classifyLessonOrientation(cs10), 'CS');
+  assert.equal(classifyLessonOrientation(chung11), 'Chung');
+  assert.equal(classifyLessonOrientation(cs12), 'CS');
+
+  const stats = computeArchiveStats([ict10, cs10, chung11, cs12]);
+  assert.equal(stats.total, 4);
+  assert.deepEqual(stats.byGrade, { grade10: 2, grade11: 1, grade12: 1 });
+  assert.deepEqual(stats.byOrientation, { ict: 1, cs: 2, chung: 1 });
 });

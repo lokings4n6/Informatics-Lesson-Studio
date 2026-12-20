@@ -44,8 +44,98 @@ export function buildTtsCacheKey(voice: TtsVoiceName, text: string): string {
 }
 
 export interface CachedTtsAudio {
-  audioBase64: string;
+  audioBuffer?: Buffer;
+  audioBase64?: string;
   mimeType: string;
+}
+
+/**
+ * Splits Vietnamese narration text into natural chunks <= maxChunkLen characters
+ * (splitting along sentence punctuation first, then commas/semicolons, then word boundaries)
+ * so Google Translate TTS never truncates inputs > 200 characters.
+ */
+export function splitVietnameseTtsChunks(text: string, maxChunkLen = 180): string[] {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (!normalized) return [];
+  if (normalized.length <= maxChunkLen) return [normalized];
+
+  const hardSliceWords = (segment: string): string[] => {
+    const words = segment.split(/\s+/).filter(Boolean);
+    const out: string[] = [];
+    let current = '';
+    for (const word of words) {
+      if (word.length > maxChunkLen) {
+        if (current) {
+          out.push(current);
+          current = '';
+        }
+        for (let i = 0; i < word.length; i += maxChunkLen) {
+          out.push(word.slice(i, i + maxChunkLen));
+        }
+        continue;
+      }
+      const candidate = current ? `${current} ${word}` : word;
+      if (candidate.length <= maxChunkLen) {
+        current = candidate;
+      } else {
+        if (current) out.push(current);
+        current = word;
+      }
+    }
+    if (current) out.push(current);
+    return out;
+  };
+
+  // First split on sentence boundaries (. ! ? …)
+  const sentences = normalized
+    .split(/(?<=[.!?…])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  // Refine any sentence still > maxChunkLen along commas / semicolons / colons
+  const clauses: string[] = [];
+  for (const sentence of sentences) {
+    if (sentence.length <= maxChunkLen) {
+      clauses.push(sentence);
+    } else {
+      const parts = sentence
+        .split(/(?<=[,;:])\s+/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      for (const part of parts) {
+        if (part.length <= maxChunkLen) {
+          clauses.push(part);
+        } else {
+          clauses.push(...hardSliceWords(part));
+        }
+      }
+    }
+  }
+
+  // Greedily merge adjacent short clauses while keeping total <= maxChunkLen
+  const merged: string[] = [];
+  let buffer = '';
+  for (const clause of clauses) {
+    const candidate = buffer ? `${buffer} ${clause}` : clause;
+    if (candidate.length <= maxChunkLen) {
+      buffer = candidate;
+    } else {
+      if (buffer) merged.push(buffer);
+      buffer = clause;
+    }
+  }
+  if (buffer) merged.push(buffer);
+
+  return merged;
+}
+
+export function buildGoogleTranslateTtsUrl(chunkText: string): string {
+  const url = new URL('https://translate.googleapis.com/translate_tts');
+  url.searchParams.set('ie', 'UTF-8');
+  url.searchParams.set('tl', 'vi');
+  url.searchParams.set('client', 'tw-ob');
+  url.searchParams.set('q', chunkText);
+  return url.toString();
 }
 
 export class BoundedTtsCache {

@@ -8,7 +8,7 @@ import { StudentView } from './components/StudentView';
 import { TeacherView } from './components/TeacherView';
 import { LESSON_12_GRAPHICS } from './data/lesson12Graphics';
 import { SAMPLE_LESSON_16 } from './data/sampleLesson16';
-import { GeneratedLessonBundle } from './types/lesson';
+import { GeneratedLessonBundle, LessonPlan5512 } from './types/lesson';
 import {
   cancelServerUpload,
   splitNdjsonBuffer,
@@ -120,7 +120,10 @@ export default function App() {
 
   // Persist saved archive & active lesson selection to localStorage
   useEffect(() => {
-    saveArchiveToStorage(savedLessons);
+    const result = saveArchiveToStorage(savedLessons);
+    if (!result.ok && result.isQuotaExceeded) {
+      setErrorMessage(result.warningMessage);
+    }
   }, [savedLessons]);
 
   useEffect(() => {
@@ -157,6 +160,15 @@ export default function App() {
   const handleSaveCurrentLesson = () => {
     if (!lessonBundle) return;
     setSavedLessons((prev) => upsertLessonInArchive(prev, lessonBundle));
+  };
+
+  const handleUpdateCurrentLessonPlan = (updatedPlan: LessonPlan5512) => {
+    if (!lessonBundle) return;
+    const updatedBundle: GeneratedLessonBundle = {
+      ...lessonBundle,
+      lessonPlan: updatedPlan,
+    };
+    setSavedLessons((prev) => upsertLessonInArchive(prev, updatedBundle));
   };
 
   const handleExportCurrentWord = () => {
@@ -272,6 +284,8 @@ export default function App() {
         requestBody = {
           mode: 'upload',
           uploadId: uploaded.uploadId,
+          ...(typeof payload.startPage === 'number' ? { startPage: payload.startPage } : {}),
+          ...(typeof payload.endPage === 'number' ? { endPage: payload.endPage } : {}),
         };
       } else if (payload.mode === 'link') {
         setUploadProgress({
@@ -353,18 +367,17 @@ export default function App() {
         }
 
         if (buffer.trim()) {
+          let tail: any = null;
           try {
-            const tail = JSON.parse(buffer.trim());
-            if (tail.type === 'error') {
-              throw new Error(tail.error || 'Có lỗi xảy ra khi xử lý giáo án.');
-            }
-            if (tail.type === 'result' && tail.data) {
-              finalBundle = tail.data as GeneratedLessonBundle;
-            }
-          } catch (tailErr: any) {
-            if (tailErr instanceof Error && !tailErr.message.includes('JSON')) {
-              throw tailErr;
-            }
+            tail = JSON.parse(buffer.trim());
+          } catch {
+            tail = null;
+          }
+          if (tail?.type === 'error') {
+            throw new Error(tail.error || 'Có lỗi xảy ra khi xử lý giáo án.');
+          }
+          if (tail?.type === 'result' && tail.data) {
+            finalBundle = tail.data as GeneratedLessonBundle;
           }
         }
       } else {
@@ -454,6 +467,21 @@ export default function App() {
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-8">
+        {activeTab !== 'input' && errorMessage && (
+          <div
+            role="alert"
+            className="no-print mb-6 bg-amber-50 border border-amber-300 text-amber-950 rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-sm"
+          >
+            <p className="leading-relaxed">{errorMessage}</p>
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              className="text-xs font-semibold text-amber-900 hover:text-amber-700 underline shrink-0 cursor-pointer"
+            >
+              Đóng
+            </button>
+          </div>
+        )}
         {activeTab === 'input' && (
           <InputPanel
             onGenerate={handleGenerateLesson}
@@ -477,6 +505,7 @@ export default function App() {
               sourceTitle={lessonBundle.sourceTitle}
               isSaved={isCurrentLessonSaved}
               onSaveToLibrary={handleSaveCurrentLesson}
+              onUpdatePlan={handleUpdateCurrentLessonPlan}
             />
           ) : (
             renderMissingLessonPrompt()

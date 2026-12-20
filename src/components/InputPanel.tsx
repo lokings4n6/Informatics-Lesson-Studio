@@ -35,6 +35,8 @@ export interface GeneratePayload {
   text?: string;
   url?: string;
   file?: File;
+  startPage?: number;
+  endPage?: number;
 }
 
 interface InputPanelProps {
@@ -84,6 +86,8 @@ export const InputPanel: React.FC<InputPanelProps> = ({
   const [sourceMode, setSourceMode] = useState<InputSourceMode>('file');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedFileCategory, setSelectedFileCategory] = useState<'pdf' | 'docx' | 'image' | null>(null);
+  const [pdfStartPage, setPdfStartPage] = useState('');
+  const [pdfEndPage, setPdfEndPage] = useState('');
   const [fileError, setFileError] = useState<string | null>(null);
   const [linkUrl, setLinkUrl] = useState('');
   const [linkPreviewText, setLinkPreviewText] = useState('');
@@ -210,6 +214,8 @@ export const InputPanel: React.FC<InputPanelProps> = ({
     setFileError(null);
     setLocalError(null);
     setQuickNotice(null);
+    setPdfStartPage('');
+    setPdfEndPage('');
     onClearError?.();
     if (!file) {
       setSelectedFile(null);
@@ -289,9 +295,39 @@ export const InputPanel: React.FC<InputPanelProps> = ({
         setLocalError(check.error || 'Tệp tải lên không hợp lệ.');
         return;
       }
+
+      let startPage: number | undefined;
+      let endPage: number | undefined;
+      if (check.category === 'pdf') {
+        const trimmedStart = pdfStartPage.trim();
+        const trimmedEnd = pdfEndPage.trim();
+        if (trimmedStart !== '') {
+          const parsedStart = Number(trimmedStart);
+          if (!Number.isInteger(parsedStart) || parsedStart < 1) {
+            setLocalError('Số "Từ trang" phải là số nguyên dương (từ 1 trở lên).');
+            return;
+          }
+          startPage = parsedStart;
+        }
+        if (trimmedEnd !== '') {
+          const parsedEnd = Number(trimmedEnd);
+          if (!Number.isInteger(parsedEnd) || parsedEnd < 1) {
+            setLocalError('Số "Đến trang" phải là số nguyên dương (từ 1 trở lên).');
+            return;
+          }
+          endPage = parsedEnd;
+        }
+        if (startPage !== undefined && endPage !== undefined && startPage > endPage) {
+          setLocalError('Khoảng trang PDF không hợp lệ: "Từ trang" phải nhỏ hơn hoặc bằng "Đến trang".');
+          return;
+        }
+      }
+
       await onGenerate({
         mode: 'file',
         file: selectedFile,
+        ...(startPage !== undefined ? { startPage } : {}),
+        ...(endPage !== undefined ? { endPage } : {}),
       });
       return;
     }
@@ -627,6 +663,65 @@ export const InputPanel: React.FC<InputPanelProps> = ({
                   </div>
                 )}
               </div>
+
+              {selectedFile && selectedFileCategory === 'pdf' && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-800">
+                      Khoảng trang PDF (tùy chọn)
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Để trống nếu muốn đọc toàn bộ tài liệu (tối đa 60 trang). Nhập số trang cụ thể để trích xuất đúng bài học cần soạn.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="pdf-start-page"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        Từ trang
+                      </label>
+                      <input
+                        id="pdf-start-page"
+                        type="number"
+                        min={1}
+                        step={1}
+                        inputMode="numeric"
+                        value={pdfStartPage}
+                        onChange={(e) => {
+                          setPdfStartPage(e.target.value);
+                          if (localError) setLocalError(null);
+                        }}
+                        placeholder="Ví dụ: 1"
+                        className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 focus:border-sky-600 tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="pdf-end-page"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        Đến trang
+                      </label>
+                      <input
+                        id="pdf-end-page"
+                        type="number"
+                        min={1}
+                        step={1}
+                        inputMode="numeric"
+                        value={pdfEndPage}
+                        onChange={(e) => {
+                          setPdfEndPage(e.target.value);
+                          if (localError) setLocalError(null);
+                        }}
+                        placeholder="Ví dụ: 12"
+                        className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 focus:border-sky-600 tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

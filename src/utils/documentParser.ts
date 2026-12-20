@@ -19,16 +19,75 @@ const MAX_PDF_PAGES = 60;
 const MAX_EXTRACTED_CHARS = 45000;
 const MIN_MEANINGFUL_TEXT_CHARS = 40;
 
+export interface PdfPageRangeOptions {
+  startPage?: number;
+  endPage?: number;
+}
+
 export interface PdfExtractionResult {
   text: string;
   numPages: number;
   pagesExtracted: number;
+  startPage: number;
+  endPage: number;
   truncated: boolean;
   hasExtractableText: boolean;
 }
 
 /**
- * Extracts and XSS-sanitizes plain text from a Word (.docx) buffer using mammoth.
+ * Resolves an optional [startPage, endPage] range against totalPages.
+ * When both/either bounds are valid positive integers with start <= end and start <= totalPages,
+ * extracts strictly within that range (capped at MAX_PDF_PAGES pages from start).
+ * Otherwise falls back safely to pages 1..min(totalPages, MAX_PDF_PAGES).
+ */
+export function resolvePdfPageRange(
+  totalPages: number,
+  options?: PdfPageRangeOptions
+): {
+  fromPage: number;
+  toPage: number;
+  usedCustomRange: boolean;
+  rangeTruncated: boolean;
+} {
+  if (totalPages <= 0) {
+    return { fromPage: 1, toPage: 0, usedCustomRange: false, rangeTruncated: false };
+  }
+
+  const rawStart = options?.startPage;
+  const rawEnd = options?.endPage;
+
+  const hasStart = rawStart !== undefined && rawStart !== null;
+  const hasEnd = rawEnd !== undefined && rawEnd !== null;
+
+  const startValid = !hasStart || (typeof rawStart === 'number' && Number.isInteger(rawStart) && rawStart >= 1);
+  const endValid = !hasEnd || (typeof rawEnd === 'number' && Number.isInteger(rawEnd) && rawEnd >= 1);
+
+  if ((hasStart || hasEnd) && startValid && endValid) {
+    const start = hasStart ? (rawStart as number) : 1;
+    const desiredEnd = hasEnd ? (rawEnd as number) : totalPages;
+    if (start <= desiredEnd && start <= totalPages) {
+      const clampedEnd = Math.min(totalPages, desiredEnd);
+      const maxWindowEnd = Math.min(clampedEnd, start + MAX_PDF_PAGES - 1);
+      return {
+        fromPage: start,
+        toPage: maxWindowEnd,
+        usedCustomRange: true,
+        rangeTruncated: clampedEnd > maxWindowEnd,
+      };
+    }
+  }
+
+  const fallbackEnd = Math.min(totalPages, MAX_PDF_PAGES);
+  return {
+    fromPage: 1,
+    toPage: fallbackEnd,
+    usedCustomRange: false,
+    rangeTruncated: totalPages > MAX_PDF_PAGES,
+  };
+}
+
+/**
+ * Extracts and XSS-sanitizes text from a Word (.docx) buffer using mammoth.
  */
 export async function extractTextFromDocxBuffer(buffer: Buffer): Promise<string> {
   if (!buffer || buffer.byteLength === 0) {
@@ -71,10 +130,14 @@ export async function extractTextFromDocxFile(filePath: string): Promise<string>
 
 /**
  * Extracts and XSS-sanitizes text from a PDF buffer using pdfjs-dist.
- * Stops early once MAX_EXTRACTED_CHARS or MAX_PDF_PAGES is reached and yields to the
- * event loop between pages so large 50MB textbooks do not freeze Node.js or trigger OOM.
+ * Respects optional [startPage, endPage] range when valid, stops early once
+ * MAX_EXTRACTED_CHARS or MAX_PDF_PAGES is reached, and yields to the event loop
+ * between pages so large 50MB textbooks do not freeze Node.js or trigger OOM.
  */
-export async function extractTextFromPdfBuffer(buffer: Buffer): Promise<PdfExtractionResult> {
+export async function extractTextFromPdfBuffer(
+  buffer: Buffer,
+  options?: PdfPageRangeOptions
+): Promise<PdfExtractionResult> {
   if (!buffer || buffer.byteLength === 0) {
     throw new Error('Tệp PDF rỗng hoặc không hợp lệ.');
   }
@@ -90,13 +153,17 @@ export async function extractTextFromPdfBuffer(buffer: Buffer): Promise<PdfExtra
   try {
     const pdfDoc = await loadingTask.promise;
     const totalPages = pdfDoc.numPages;
-    const pagesToRead = Math.min(totalPages, MAX_PDF_PAGES);
+    const { fromPage, toPage, usedCustomRange, rangeTruncated } = resolvePdfPageRange(
+      totalPages,
+      options
+    );
     const pageTexts: string[] = [];
     let accumulatedLength = 0;
     let pagesExtracted = 0;
-    let truncated = totalPages > MAX_PDF_PAGES;
+    let lastPageRead = fromPage;
+    let truncated = rangeTruncated;
 
-    for (let pageNum = 1; pageNum <= pagesToRead; pageNum++) {
+    for (let pageNum = fromPage; pageNum <= toPage; pageNum++) {
       const page = await pdfDoc.getPage(pageNum);
       try {
         const content = await page.getTextContent();
@@ -112,22 +179,24 @@ export async function extractTextFromPdfBuffer(buffer: Buffer): Promise<PdfExtra
           .replace(/ {2,}/g, ' ')
           .trim();
         if (cleanedPage) {
-          const entry = pagesToRead > 1 ? `[Trang ${pageNum}]\n${cleanedPage}` : cleanedPage;
+          const shouldTagPage = toPage > fromPage || usedCustomRange;
+          const entry = shouldTagPage ? `[Trang ${pageNum}]\n${cleanedPage}` : cleanedPage;
           pageTexts.push(entry);
           accumulatedLength += entry.length + 2;
         }
-        pagesExtracted = pageNum;
+        pagesExtracted += 1;
+        lastPageRead = pageNum;
       } finally {
         page.cleanup();
       }
 
       if (accumulatedLength >= MAX_EXTRACTED_CHARS) {
-        if (pageNum < totalPages) truncated = true;
+        if (pageNum < toPage) truncated = true;
         break;
       }
 
       // Yield to keep the Express server responsive during multi-page textbook extraction
-      if (pageNum % 3 === 0) {
+      if (pagesExtracted % 3 === 0) {
         await new Promise((resolve) => setImmediate(resolve));
       }
     }
@@ -142,6 +211,8 @@ export async function extractTextFromPdfBuffer(buffer: Buffer): Promise<PdfExtra
       text: combined,
       numPages: totalPages,
       pagesExtracted,
+      startPage: fromPage,
+      endPage: pagesExtracted > 0 ? lastPageRead : fromPage,
       truncated,
       hasExtractableText: combined.length >= MIN_MEANINGFUL_TEXT_CHARS,
     };
@@ -155,9 +226,13 @@ export async function extractTextFromPdfBuffer(buffer: Buffer): Promise<PdfExtra
 }
 
 /**
- * Reads a PDF file from disk and extracts bounded text, releasing the buffer right after.
+ * Reads a PDF file from disk and extracts bounded text (optionally within a page range),
+ * releasing the buffer right after.
  */
-export async function extractTextFromPdfFile(filePath: string): Promise<PdfExtractionResult> {
+export async function extractTextFromPdfFile(
+  filePath: string,
+  options?: PdfPageRangeOptions
+): Promise<PdfExtractionResult> {
   const buffer = await fs.readFile(filePath);
-  return extractTextFromPdfBuffer(buffer);
+  return extractTextFromPdfBuffer(buffer, options);
 }

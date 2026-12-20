@@ -43,9 +43,11 @@ import {
 import { resolveGeminiModelChain, runWithModelFallback } from './server/geminiFallback';
 import {
   BoundedTtsCache,
+  buildGoogleTranslateTtsUrl,
   buildTtsCacheKey,
+  DEFAULT_TTS_VOICE,
   prepareVietnameseTtsText,
-  resolveSafeTtsVoice,
+  splitVietnameseTtsChunks,
 } from './server/ttsHelper';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -65,17 +67,6 @@ function getGeminiClient(): GoogleGenAI {
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
-
-// Audio TTS requires v1beta (dedicated module-scope client per SDK guidelines).
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
 
 const ttsAudioCache = new BoundedTtsCache(60);
 
@@ -304,16 +295,31 @@ async function callGeminiWithRetry(
     maxRetriesPerModel: 1,
     baseDelayMs: 800,
     execute: async (model) => {
-      const interaction = await ai.interactions.create({
-        model,
-        system_instruction: CV_5512_SYSTEM_INSTRUCTION,
-        input: inputBlocks,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: CV_5512_RESPONSE_SCHEMA,
-        },
+      const GEMINI_REQUEST_TIMEOUT_MS = 90_000;
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const interaction = await Promise.race([
+        ai.interactions.create({
+          model,
+          system_instruction: CV_5512_SYSTEM_INSTRUCTION,
+          input: inputBlocks,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: CV_5512_RESPONSE_SCHEMA,
+          },
+        }),
+        new Promise<never>((_resolve, reject) => {
+          timeoutId = setTimeout(() => {
+            reject(
+              new Error(
+                'Gemini API phản hồi quá chậm (vượt quá 90 giây). Vui lòng thử lại sau hoặc rút gọn nội dung học liệu.'
+              )
+            );
+          }, GEMINI_REQUEST_TIMEOUT_MS);
+        }),
+      ]).finally(() => {
+        if (timeoutId) clearTimeout(timeoutId);
       });
       const text = interaction.output_text?.trim();
       if (!text) {
@@ -483,7 +489,41 @@ async function startServer() {
     let uploadedGeminiFileName: string | undefined;
 
     try {
-      const { mode, uploadId, text, url, fileName, mimeType, base64Data } = req.body ?? {};
+      const { mode, uploadId, text, url, fileName, mimeType, base64Data, startPage, endPage } =
+        req.body ?? {};
+      const parseOptionalPage = (
+        raw: unknown
+      ): { provided: boolean; valid: boolean; value?: number } => {
+        if (raw === undefined || raw === null || raw === '') {
+          return { provided: false, valid: true };
+        }
+        const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+        if (!Number.isInteger(num) || num < 1 || num > 10000) {
+          return { provided: true, valid: false };
+        }
+        return { provided: true, valid: true, value: num };
+      };
+      const startPageCheck = parseOptionalPage(startPage);
+      const endPageCheck = parseOptionalPage(endPage);
+      if (!startPageCheck.valid || !endPageCheck.valid) {
+        return sendError(
+          400,
+          'Khoảng trang PDF không hợp lệ. Vui lòng nhập số trang nguyên dương từ 1 trở lên.'
+        );
+      }
+      if (
+        startPageCheck.value !== undefined &&
+        endPageCheck.value !== undefined &&
+        startPageCheck.value > endPageCheck.value
+      ) {
+        return sendError(
+          400,
+          'Khoảng trang PDF không hợp lệ: "Từ trang" phải nhỏ hơn hoặc bằng "Đến trang".'
+        );
+      }
+      const requestedStartPage = startPageCheck.value;
+      const requestedEndPage = endPageCheck.value;
+
       const inputBlocks: any[] = [];
       let sourceTitle = 'Học liệu tùy chỉnh';
       let sourceType: 'pdf' | 'docx' | 'image' | 'link' | 'text' = 'text';
@@ -525,24 +565,43 @@ async function startServer() {
         } else if (session.category === 'pdf') {
           sourceType = 'pdf';
           const isLargePdf = session.expectedSize > LARGE_PDF_FILES_API_THRESHOLD_BYTES;
+          const hasCustomPageRange =
+            requestedStartPage !== undefined || requestedEndPage !== undefined;
+          const rangeLabel = hasCustomPageRange
+            ? `trang ${requestedStartPage ?? 1}–${requestedEndPage ?? 'hết'}`
+            : '';
 
           if (!isLargePdf) {
             sendProgress(
               'extracting',
               56,
-              `Đang bóc tách văn bản PDF (${formatBytesVi(session.expectedSize)})...`
+              hasCustomPageRange
+                ? `Đang bóc tách văn bản PDF (${rangeLabel})...`
+                : `Đang bóc tách văn bản PDF (${formatBytesVi(session.expectedSize)})...`
             );
             let pdfResult;
             try {
-              pdfResult = await extractTextFromPdfFile(session.filePath);
+              pdfResult = await extractTextFromPdfFile(session.filePath, {
+                startPage: requestedStartPage,
+                endPage: requestedEndPage,
+              });
             } catch (extractErr: any) {
               return sendError(400, extractErr.message);
             }
 
+            if (requestedStartPage !== undefined && requestedStartPage > pdfResult.numPages) {
+              return sendError(
+                400,
+                `Trang bắt đầu (${requestedStartPage}) vượt quá tổng số trang của tệp PDF (${pdfResult.numPages} trang).`
+              );
+            }
+
             if (pdfResult.hasExtractableText) {
-              const truncationNote = pdfResult.truncated
-                ? ` (đã trích xuất ${pdfResult.pagesExtracted}/${pdfResult.numPages} trang đầu để đảm bảo hiệu năng)`
-                : ` (${pdfResult.numPages} trang)`;
+              const truncationNote = hasCustomPageRange
+                ? ` (trích xuất từ trang ${pdfResult.startPage} đến trang ${pdfResult.endPage} / ${pdfResult.numPages} trang${pdfResult.truncated ? ', có giới hạn ký tự/trang tối đa' : ''})`
+                : pdfResult.truncated
+                  ? ` (đã trích xuất ${pdfResult.pagesExtracted}/${pdfResult.numPages} trang đầu để đảm bảo hiệu năng)`
+                  : ` (${pdfResult.numPages} trang)`;
               inputBlocks.push({
                 type: 'text',
                 text: `Hãy chuyển đổi nội dung văn bản bóc tách từ tệp PDF "${sourceTitle}"${truncationNote} sau đây thành giáo án chuẩn Công văn 5512, phân hệ Học sinh và phân hệ Giáo viên:\n\n${pdfResult.text}`,
@@ -563,9 +622,12 @@ async function startServer() {
                 mime_type: uploaded.mimeType,
                 uri: uploaded.uri,
               });
+              const rangeDirective = hasCustomPageRange
+                ? ` Chỉ tập trung đọc và trích xuất nội dung thuộc khoảng ${rangeLabel} của tài liệu.`
+                : '';
               inputBlocks.push({
                 type: 'text',
-                text: `Tệp PDF "${sourceTitle}" là bản scan dạng hình ảnh. Hãy nhận dạng nội dung trang sách và chuyển đổi thành giáo án chuẩn Công văn 5512, phân hệ Học sinh và phân hệ Giáo viên.`,
+                text: `Tệp PDF "${sourceTitle}" là bản scan dạng hình ảnh.${rangeDirective} Hãy nhận dạng nội dung trang sách và chuyển đổi thành giáo án chuẩn Công văn 5512, phân hệ Học sinh và phân hệ Giáo viên.`,
               });
             }
           } else {
@@ -584,9 +646,12 @@ async function startServer() {
               mime_type: uploaded.mimeType,
               uri: uploaded.uri,
             });
+            const rangeDirective = hasCustomPageRange
+              ? ` Hãy tập trung phân tích duy nhất nội dung trong khoảng ${rangeLabel} của tài liệu.`
+              : '';
             inputBlocks.push({
               type: 'text',
-              text: `Hãy phân tích tài liệu PDF dung lượng lớn "${sourceTitle}" (${formatBytesVi(session.expectedSize)}) và chuyển đổi trọng tâm bài học thành giáo án chuẩn Công văn 5512 (45 phút), phân hệ Học sinh và phân hệ Giáo viên.`,
+              text: `Hãy phân tích tài liệu PDF dung lượng lớn "${sourceTitle}" (${formatBytesVi(session.expectedSize)}).${rangeDirective} Chuyển đổi trọng tâm bài học thành giáo án chuẩn Công văn 5512 (45 phút), phân hệ Học sinh và phân hệ Giáo viên.`,
             });
           }
         } else {
@@ -758,88 +823,103 @@ async function startServer() {
     }
   });
 
-  // Vietnamese narration endpoint using Gemini Flash Lite TTS (gemini-3.8-flash-lite-tts)
+  // Vietnamese narration MP3 endpoint proxying Google Translate TTS with sentence chunking & instant cache
   app.post('/api/tts', async (req, res) => {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-      res.status(503).json({
-        error: 'Máy chủ chưa được cấu hình khóa dịch vụ giọng đọc tiếng Việt.',
-      });
-      return;
-    }
-
     const textCheck = prepareVietnameseTtsText(req.body?.text);
     if (!textCheck.valid) {
       res.status(400).json({ error: textCheck.error });
       return;
     }
 
-    const voice = resolveSafeTtsVoice(req.body?.voice);
-    const cacheKey = buildTtsCacheKey(voice, textCheck.text);
+    const cacheKey = buildTtsCacheKey(DEFAULT_TTS_VOICE, textCheck.text);
     const cached = ttsAudioCache.get(cacheKey);
-    if (cached) {
-      res.json({
-        audioBase64: cached.audioBase64,
-        mimeType: cached.mimeType,
-        cached: true,
-      });
+    if (cached?.audioBuffer && cached.audioBuffer.byteLength > 0) {
+      res.setHeader('Content-Type', cached.mimeType || 'audio/mpeg');
+      res.setHeader('Content-Length', String(cached.audioBuffer.byteLength));
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(cached.audioBuffer);
       return;
     }
 
-    try {
-      const interaction = await audioAi.interactions.create({
-        model: 'gemini-3.8-flash-lite-tts',
-        input: [
-          {
-            type: 'text',
-            text: textCheck.text,
-            annotations: [
-              {
-                type: 'speech_metadata',
-                style:
-                  'Giọng giáo viên Việt Nam ấm áp, truyền cảm, phát âm rõ ràng, tốc độ giảng bài tự nhiên dễ nghe',
-              },
-            ],
-          },
-        ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: 'vi-VN',
-              voice,
-            },
-          ],
-        },
-        store: false,
-      });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 25_000);
+    let clientDisconnected = false;
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true;
+        controller.abort();
+      }
+    };
+    res.on('close', onResClose);
 
-      const audio = interaction.output_audio;
-      if (!audio?.data) {
+    try {
+      const chunks = splitVietnameseTtsChunks(textCheck.text, 180);
+
+      if (chunks.length === 0) {
+        res.status(400).json({ error: 'Nội dung lời giảng không hợp lệ.' });
+        return;
+      }
+
+      const mp3Buffers: Buffer[] = [];
+      for (const chunk of chunks) {
+        if (controller.signal.aborted) {
+          break;
+        }
+        const ttsUrl = buildGoogleTranslateTtsUrl(chunk);
+        const upstream = await fetch(ttsUrl, {
+          method: 'GET',
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            Accept: 'audio/mpeg, audio/*;q=0.9, */*;q=0.8',
+          },
+        });
+
+        if (!upstream.ok) {
+          throw new Error(`Google Translate TTS returned HTTP ${upstream.status}`);
+        }
+
+        const chunkBuf = Buffer.from(await upstream.arrayBuffer());
+        if (chunkBuf.byteLength > 0) {
+          mp3Buffers.push(chunkBuf);
+        }
+      }
+
+      if (clientDisconnected || res.writableEnded) {
+        return;
+      }
+
+      if (mp3Buffers.length === 0) {
         res.status(502).json({
-          error: 'Không nhận được dữ liệu âm thanh từ dịch vụ giọng đọc.',
+          error: 'Không nhận được dữ liệu âm thanh từ dịch vụ giọng đọc tiếng Việt.',
         });
         return;
       }
 
-      const payload = {
-        audioBase64: audio.data,
-        mimeType: audio.mime_type || 'audio/wav',
-      };
-      ttsAudioCache.set(cacheKey, payload);
-      res.json({ ...payload, cached: false });
-    } catch (err: any) {
-      const status = Number(err?.status) || 502;
-      const rawMsg = String(err?.message || '');
-      const isQuota =
-        status === 429 ||
-        rawMsg.includes('RESOURCE_EXHAUSTED') ||
-        rawMsg.toLowerCase().includes('quota');
-      res.status(isQuota ? 429 : status).json({
-        error: isQuota
-          ? 'Dịch vụ giọng đọc tạm thời đạt giới hạn lượt sử dụng. Hệ thống sẽ dùng phụ đề đồng bộ.'
-          : 'Không thể tạo giọng đọc tiếng Việt lúc này. Vui lòng thử lại sau.',
+      const combinedMp3 = Buffer.concat(mp3Buffers);
+      ttsAudioCache.set(cacheKey, {
+        audioBuffer: combinedMp3,
+        mimeType: 'audio/mpeg',
       });
+
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Length', String(combinedMp3.byteLength));
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(combinedMp3);
+    } catch (err: any) {
+      if (clientDisconnected || res.writableEnded) {
+        return;
+      }
+      const isTimeout = err?.name === 'AbortError';
+      res.status(isTimeout ? 504 : 502).json({
+        error: isTimeout
+          ? 'Tải giọng đọc tiếng Việt quá thời gian chờ. Vui lòng thử lại.'
+          : 'Không thể tải giọng đọc tiếng Việt lúc này. Vui lòng thử lại sau.',
+      });
+    } finally {
+      clearTimeout(timeoutId);
+      res.off('close', onResClose);
     }
   });
 

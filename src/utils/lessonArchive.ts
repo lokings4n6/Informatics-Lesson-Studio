@@ -212,12 +212,37 @@ export function loadArchiveFromStorage(): SavedLessonRecord[] {
   }
 }
 
-export function saveArchiveToStorage(archive: SavedLessonRecord[]): boolean {
+export type SaveArchiveResult =
+  | { ok: true }
+  | { ok: false; isQuotaExceeded: boolean; warningMessage: string };
+
+export function saveArchiveToStorage(archive: SavedLessonRecord[]): SaveArchiveResult {
   try {
-    localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(archive.slice(0, MAX_ARCHIVED_LESSONS)));
-    return true;
-  } catch {
-    return false;
+    localStorage.setItem(
+      ARCHIVE_STORAGE_KEY,
+      JSON.stringify(archive.slice(0, MAX_ARCHIVED_LESSONS))
+    );
+    return { ok: true };
+  } catch (err: any) {
+    const isQuotaExceeded =
+      err?.name === 'QuotaExceededError' ||
+      err?.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+      err?.code === 22 ||
+      err?.code === 1014;
+    if (isQuotaExceeded) {
+      return {
+        ok: false,
+        isQuotaExceeded: true,
+        warningMessage:
+          'Bộ nhớ lưu trữ trên trình duyệt đã đầy nên chưa thể lưu thêm giáo án mới. Vui lòng bấm "Sao lưu JSON" để tải về máy và xóa bớt các bài cũ trong mục Lưu trữ.',
+      };
+    }
+    return {
+      ok: false,
+      isQuotaExceeded: false,
+      warningMessage:
+        'Không thể lưu kho giáo án vào trình duyệt lúc này. Vui lòng bấm "Sao lưu JSON" để tránh mất dữ liệu.',
+    };
   }
 }
 
@@ -291,4 +316,100 @@ export function saveActiveLessonIdToStorage(id: string | null): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+export type LessonOrientation = 'ICT' | 'CS' | 'Chung';
+
+export interface ArchiveStats {
+  total: number;
+  byGrade: {
+    grade10: number;
+    grade11: number;
+    grade12: number;
+  };
+  byOrientation: {
+    ict: number;
+    cs: number;
+    chung: number;
+  };
+}
+
+export function classifyLessonOrientation(lesson: SavedLessonRecord): LessonOrientation {
+  const lp = lesson.lessonPlan;
+  const rawHeaderText = [lp.tenBaiHoc, lp.monHoc, lp.boSach, lesson.sourceTitle]
+    .filter(Boolean)
+    .join(' ');
+  const headerText = rawHeaderText.toLowerCase();
+
+  // Check explicit GDPT 2018 orientation labels first
+  if (/\bcs\b|khoa học máy tính/i.test(headerText)) {
+    return 'CS';
+  }
+  if (/\bict\b|tin học ứng dụng|tin học định hướng ứng dụng/i.test(headerText)) {
+    return 'ICT';
+  }
+
+  // Non-Informatics subjects without explicit CS/ICT tags fall into 'Chung'
+  const subject = (lp.monHoc || '').trim().toLowerCase();
+  if (subject && !subject.includes('tin học') && !subject.includes('informatics')) {
+    return 'Chung';
+  }
+
+  const rawFullText = [
+    rawHeaderText,
+    ...(lp.mucTieu?.kienThuc ?? []),
+    ...(lp.mucTieu?.nangLuc?.nangLucDacThu ?? []),
+  ].join(' ');
+  const fullText = rawFullText.toLowerCase();
+
+  // Computer Science / Programming signals (keep 'AI' case-sensitive so Vietnamese 'ai' never matches)
+  if (
+    /\bAI\b/.test(rawFullText) ||
+    /\b(python|c\+\+|java|javascript|scratch|algorithm)\b|lập trình|thuật toán|cấu trúc dữ liệu|hệ nhị phân|mã nhị phân|vòng lặp|câu lệnh rẽ nhánh|chương trình con|đệ quy|trí tuệ nhân tạo/i.test(
+      fullText
+    )
+  ) {
+    return 'CS';
+  }
+
+  // ICT / Applied IT signals (graphics, office productivity, database, web design, multimedia)
+  if (
+    /\b(inkscape|gimp|photoshop|html|css|sql|word|excel|powerpoint)\b|đồ hoạ|đồ họa|thiết kế|văn bản|bảng tính|trình chiếu|cơ sở dữ liệu|trang web|đa phương tiện|mạng xã hội|phần mềm ứng dụng/i.test(
+      fullText
+    )
+  ) {
+    return 'ICT';
+  }
+
+  return 'Chung';
+}
+
+export function computeArchiveStats(lessons: SavedLessonRecord[]): ArchiveStats {
+  const stats: ArchiveStats = {
+    total: lessons.length,
+    byGrade: { grade10: 0, grade11: 0, grade12: 0 },
+    byOrientation: { ict: 0, cs: 0, chung: 0 },
+  };
+
+  for (const item of lessons) {
+    const lop = String(item.lessonPlan.lop || '').trim();
+    if (lop.includes('10')) {
+      stats.byGrade.grade10 += 1;
+    } else if (lop.includes('11')) {
+      stats.byGrade.grade11 += 1;
+    } else if (lop.includes('12')) {
+      stats.byGrade.grade12 += 1;
+    }
+
+    const orientation = classifyLessonOrientation(item);
+    if (orientation === 'ICT') {
+      stats.byOrientation.ict += 1;
+    } else if (orientation === 'CS') {
+      stats.byOrientation.cs += 1;
+    } else {
+      stats.byOrientation.chung += 1;
+    }
+  }
+
+  return stats;
 }
